@@ -208,7 +208,8 @@ func (t *thread) createStub() (*thread, error) {
 		arch.SyscallArgument{Value: uintptr(unix.CLONE_FILES | unix.CLONE_PARENT | uintptr(unix.SIGCHLD))})
 	_, childPID, err := t.syscall(&cloneRegs)
 	if err != nil {
-		return nil, fmt.Errorf("creating stub process: %w", err)
+		// The Sentry's syscall return path expects a bare errno.
+		return nil, err
 	}
 	if childPID == 0 {
 		return nil, fmt.Errorf("creating stub process: %w", errNoForkEvent)
@@ -228,14 +229,14 @@ func (t *thread) createStub() (*thread, error) {
 }
 
 func (s *subprocess) createStub() (*thread, error) {
-	req := requestStub{}
-	req.done = make(chan *thread, 1)
+	req := requestStub{result: make(chan threadResult, 1)}
 	s.requests <- req
 
-	childT := <-req.done
-	if childT == nil {
-		return nil, fmt.Errorf("createStub: failed to get clone")
+	result := <-req.result
+	if result.err != nil {
+		return nil, result.err
 	}
+	childT := result.thread
 	if err := childT.attach(); err != nil {
 		return nil, err
 	}

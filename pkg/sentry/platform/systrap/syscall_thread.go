@@ -174,17 +174,7 @@ func (t *syscallThread) init(seccompNotify bool) error {
 }
 
 func (t *syscallThread) destroy() {
-	closeSeccompNotifyFD(&t.seccompNotify)
-	if t.sentryAddr != 0 {
-		errno := hostsyscall.RawSyscallErrno(
-			unix.SYS_MUNMAP,
-			t.sentryAddr,
-			syscallThreadMessageSize,
-			0)
-		if errno != 0 {
-			panic(fmt.Sprintf("mumap failed: %v", errno))
-		}
-	}
+	t.releaseSentryResources()
 	if t.stubAddr != 0 {
 		_, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, unix.SYS_MUNMAP,
 			arch.SyscallArgument{Value: t.stubAddr},
@@ -196,6 +186,23 @@ func (t *syscallThread) destroy() {
 	}
 	t.subproc.memoryFile.DecRef(t.stackRange)
 	t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
+}
+
+// releaseSentryResources closes the listener and unmaps the syscall message
+// from the Sentry. The backing range remains allocated until the stub mapping
+// is removed or the stub exits.
+func (t *syscallThread) releaseSentryResources() {
+	closeSeccompNotifyFD(&t.seccompNotify)
+	if t.sentryAddr != 0 {
+		errno := hostsyscall.RawSyscallErrno(
+			unix.SYS_MUNMAP,
+			t.sentryAddr,
+			syscallThreadMessageSize,
+			0)
+		if errno != 0 {
+			panic(fmt.Sprintf("munmap failed: %v", errno))
+		}
+	}
 }
 
 func (t *syscallThread) installSeccompNotify() error {

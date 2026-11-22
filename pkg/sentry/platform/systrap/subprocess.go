@@ -394,6 +394,7 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 	sp.sysmsgInitRegs = ptraceThread.initRegs
 
 	if err := sp.initSyscallThread(ptraceThread, seccompNotify); err != nil {
+		ptraceThread.destroy()
 		return nil, err
 	}
 
@@ -750,7 +751,9 @@ func (t *thread) kill() {
 // will typically cause the death of the parent. This is a utility method for
 // manually created threads.
 func (t *thread) destroy() {
-	t.detach()
+	if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(t.tid), 0, uintptr(unix.SIGSTOP), 0, 0); errno != 0 && errno != unix.ESRCH {
+		panic(fmt.Sprintf("can't detach new clone: %v", errno))
+	}
 	unix.Tgkill(int(t.tgid), int(t.tid), unix.Signal(unix.SIGKILL))
 	t.wait(killed)
 }

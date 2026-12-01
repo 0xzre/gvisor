@@ -634,18 +634,17 @@ func (e *endpoint) bindLocked(addr tcpip.FullAddress) tcpip.Error {
 	return nil
 }
 
-func (e *endpoint) isBroadcastOrMulticast(nicID tcpip.NICID, addr tcpip.Address) bool {
-	return addr == header.IPv4Broadcast ||
-		header.IsV4MulticastAddress(addr) ||
-		header.IsV6MulticastAddress(addr) ||
-		e.stack.IsSubnetBroadcast(nicID, e.net.NetProto(), addr)
-}
-
 // Bind binds the endpoint to a specific local address and port.
 // Specifying a NIC is optional.
 func (e *endpoint) Bind(addr tcpip.FullAddress) tcpip.Error {
-	if addr.Addr.BitLen() != 0 && e.isBroadcastOrMulticast(addr.NIC, addr.Addr) {
-		return &tcpip.ErrBadLocalAddress{}
+	if ip := addr.Addr; ip.BitLen() != 0 {
+		if header.IsV6MulticastAddress(ip) {
+			return &tcpip.ErrInvalidEndpointState{}
+		}
+		if ip == header.IPv4Broadcast || header.IsV4MulticastAddress(ip) ||
+			e.stack.IsSubnetBroadcast(addr.NIC, e.net.NetProto(), ip) {
+			return &tcpip.ErrBadLocalAddress{}
+		}
 	}
 
 	e.mu.Lock()

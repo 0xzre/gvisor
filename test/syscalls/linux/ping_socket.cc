@@ -34,7 +34,6 @@
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/strings/str_join.h"
-#include "absl/types/optional.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/memory_util.h"
@@ -428,7 +427,6 @@ TEST(PingSocket, ReceiveIPv6PktInfo) {
 struct BindTestCase {
   TestAddress bind_to;
   int want = 0;
-  absl::optional<int> want_gvisor;
 };
 
 // Test fixture for socket binding.
@@ -445,18 +443,14 @@ TEST_P(Fixture, Bind) {
   }
   auto socket_fd = std::move(socket).ValueOrDie();
 
-  const int want = test_case.want_gvisor.has_value() && IsRunningOnGvisor() &&
-                           !IsRunningWithHostinet()
-                       ? *test_case.want_gvisor
-                       : test_case.want;
-  if (want == 0) {
+  if (test_case.want == 0) {
     EXPECT_THAT(bind(socket_fd->get(), AsSockAddr(&test_case.bind_to.addr),
                      test_case.bind_to.addr_len),
                 SyscallSucceeds());
   } else {
     EXPECT_THAT(bind(socket_fd->get(), AsSockAddr(&test_case.bind_to.addr),
                      test_case.bind_to.addr_len),
-                SyscallFailsWithErrno(want));
+                SyscallFailsWithErrno(test_case.want));
   }
 }
 
@@ -469,7 +463,6 @@ std::vector<std::tuple<SocketKind, BindTestCase>> ICMPTestCases() {
           {
               .bind_to = V4Any(),
               .want = 0,
-              .want_gvisor = 0,
           },
           {
               .bind_to = V4Broadcast(),
@@ -568,28 +561,21 @@ std::vector<std::tuple<SocketKind, BindTestCase>> ICMPv6TestCases() {
               .bind_to = V6Loopback(),
               .want = 0,
           },
-          // TODO(gvisor.dev/issue/6021): Remove want_gvisor from all the
-          // multicast test cases below once ICMPv6 sockets return EINVAL when
-          // binding to IPv6 multicast addresses.
           {
               .bind_to = V6Multicast(),
               .want = EINVAL,
-              .want_gvisor = EADDRNOTAVAIL,
           },
           {
               .bind_to = V6MulticastInterfaceLocalAllNodes(),
               .want = EINVAL,
-              .want_gvisor = EADDRNOTAVAIL,
           },
           {
               .bind_to = V6MulticastLinkLocalAllNodes(),
               .want = EINVAL,
-              .want_gvisor = EADDRNOTAVAIL,
           },
           {
               .bind_to = V6MulticastLinkLocalAllRouters(),
               .want = EINVAL,
-              .want_gvisor = EADDRNOTAVAIL,
           },
           {
               .bind_to = V6AddrStr("IPv6UnknownUnicast", "fc00::1"),

@@ -1581,6 +1581,17 @@ func (s *Stack) AllAddressInfo() map[tcpip.NICID][]ProtocolAddressInfo {
 	return nics
 }
 
+// NICAddressInfo returns the protocol address information for the given NIC.
+func (s *Stack) NICAddressInfo(id tcpip.NICID) []ProtocolAddressInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if nic, ok := s.nics[id]; ok {
+		return nic.allAddressInfo()
+	}
+	return nil
+}
+
 // GetMainNICAddress returns the first non-deprecated primary address and prefix
 // for the given NIC and protocol. If no non-deprecated primary addresses exist,
 // a deprecated address will be returned. If no deprecated addresses exist, the

@@ -238,7 +238,7 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 	flags := msg.Header().Flags
 	if ifinfomsg.Index == 0 {
 		if flags&linux.NLM_F_CREATE != 0 {
-			return s.newInterface(ctx, msg, attrs)
+			return s.newInterface(ctx, ifinfomsg, attrs)
 		}
 		return syserr.ErrNoDevice
 	}
@@ -252,27 +252,14 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 		return err
 	}
 	defer s.unlockSrcAndDst(ctx, dstNs)
-	return s.setLinkLocked(ctx, tcpip.NICID(ifinfomsg.Index), attrs, ifinfomsg.Flags, ifinfomsg.Change, dstNs)
+	return s.setLinkLocked(ctx, tcpip.NICID(ifinfomsg.Index), attrs, ifinfomsg.Flags, ifinfomsg.Change, dstNs, true /* notify */)
 }
 
-// If the linkAttrs map contains IFLA_NET_NS_FD, locks the source and
-// destination stacks and returns the destination netns, which must
-// be passed into unlockSrcAndDst by the caller.
-//
-// If instead the linkAttrs map does not contain IFLA_NET_NS_FD, or if it
-// points to the same netns as the source stack, only locks the source stack
-// and returns nil.
-//
-// If the netns fd is invalid, or the calling context lacks CAP_NET_ADMIN,
-// returns an error.
-func (s *Stack) lockSrcAndDst(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesView) (*inet.Namespace, *syserr.Error) {
-	if linkAttrs == nil {
-		s.linkMu.Lock()
-		return nil, nil
-	}
+// linkDestination returns a reference to the namespace specified by IFLA_NET_NS_FD
+// after verifying CAP_NET_ADMIN in it. It returns nil if the attribute is absent.
+func linkDestination(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesView) (*inet.Namespace, *syserr.Error) {
 	v, ok := linkAttrs[linux.IFLA_NET_NS_FD]
 	if !ok {
-		s.linkMu.Lock()
 		return nil, nil
 	}
 
@@ -292,22 +279,24 @@ func (s *Stack) lockSrcAndDst(ctx context.Context, linkAttrs map[uint16]nlmsg.By
 		ns.DecRef(ctx)
 		return nil, syserr.ErrNotPermittedNet
 	}
+	return ns, nil
+}
 
-	dst := ns.Stack().(*Stack)
-	if s == dst {
-		ns.DecRef(ctx)
+// lockSrcAndDst locks the source and destination stacks. It returns nil if
+// there is no distinct destination. Pass the result to unlockSrcAndDst.
+func (s *Stack) lockSrcAndDst(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesView) (*inet.Namespace, *syserr.Error) {
+	ns, err := linkDestination(ctx, linkAttrs)
+	if err != nil {
+		return nil, err
+	}
+	if ns == nil || ns.Stack().(*Stack) == s {
+		if ns != nil {
+			ns.DecRef(ctx)
+		}
 		s.linkMu.Lock()
 		return nil, nil
 	}
-	// No failures from this point on, ns.DecRef() is called in unlockSrcAndDst().
-
-	if s.id < dst.id {
-		s.linkMu.Lock()
-		dst.linkMu.NestedLock(netstackLinkLockDeststack)
-	} else {
-		dst.linkMu.Lock()
-		s.linkMu.NestedLock(netstackLinkLockDeststack)
-	}
+	s.lockLinkPair(ns.Stack().(*Stack))
 	return ns, nil
 }
 
@@ -316,29 +305,43 @@ func (s *Stack) unlockSrcAndDst(ctx context.Context, ns *inet.Namespace) {
 		s.linkMu.Unlock()
 		return
 	}
-	dst := ns.Stack().(*Stack)
-	if s == dst {
-		// This cannot happen because lockSrcAndDst() returns nil in this case.
-		panic("unlockSrcAndDst called with dst == src")
-	}
-
-	if s.id < dst.id {
-		dst.linkMu.NestedUnlock(netstackLinkLockDeststack)
-		s.linkMu.Unlock()
-	} else {
-		s.linkMu.NestedUnlock(netstackLinkLockDeststack)
-		dst.linkMu.Unlock()
-	}
+	s.unlockLinkPair(ns.Stack().(*Stack))
 	ns.DecRef(ctx)
 }
 
-// precondition: s.linkLock is held. If dstNs is not nil, dstNs.Stack.linkMu is
+func (s *Stack) lockLinkPair(peer *Stack) {
+	switch {
+	case s == peer:
+		s.linkMu.Lock()
+	case s.id < peer.id:
+		s.linkMu.Lock()
+		peer.linkMu.NestedLock(netstackLinkLockDeststack)
+	default:
+		peer.linkMu.Lock()
+		s.linkMu.NestedLock(netstackLinkLockDeststack)
+	}
+}
+
+func (s *Stack) unlockLinkPair(peer *Stack) {
+	switch {
+	case s == peer:
+		s.linkMu.Unlock()
+	case s.id < peer.id:
+		peer.linkMu.NestedUnlock(netstackLinkLockDeststack)
+		s.linkMu.Unlock()
+	default:
+		s.linkMu.NestedUnlock(netstackLinkLockDeststack)
+		peer.linkMu.Unlock()
+	}
+}
+
+// precondition: s.linkMu is held. If dstNs is not nil, dstNs.Stack.linkMu is
 // also held.
 //
 // flags and change are the ifi_flags and ifi_change fields of the request; see
 // combineLinkFlags. Like Linux's do_setlink, setLinkLocked changes the
 // interface flags only if one of them is nonzero.
-func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map[uint16]nlmsg.BytesView, flags, change uint32, dstNs *inet.Namespace) *syserr.Error {
+func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map[uint16]nlmsg.BytesView, flags, change uint32, dstNs *inet.Namespace, notify bool) *syserr.Error {
 	src := s
 	changed := false
 	nicInfo, ok := src.Stack.SingleNICInfo(id)
@@ -454,7 +457,7 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 		}
 	}
 
-	if changed {
+	if changed && notify {
 		src.sendChangeEvent(ctx, id)
 	}
 	return nil
@@ -522,7 +525,7 @@ func (s *Stack) setUpLocked(ctx context.Context, id tcpip.NICID, up bool) *syser
 	if !up {
 		// Snapshot addresses before disabling the NIC, since IPv6 address
 		// enumeration hides addresses while disabled.
-		addrs := s.Stack.AllAddressInfo()[id]
+		addrs := s.Stack.NICAddressInfo(id)
 		if err := s.Stack.DisableNIC(id); err != nil {
 			return syserr.TranslateNetstackError(err)
 		}
@@ -534,7 +537,7 @@ func (s *Stack) setUpLocked(ctx context.Context, id tcpip.NICID, up bool) *syser
 	}
 	// Restore the connected routes of IPv6 addresses that keep_addr_on_down
 	// kept across the down.
-	for _, addr := range s.Stack.AllAddressInfo()[id] {
+	for _, addr := range s.Stack.NICAddressInfo(id) {
 		if addr.Protocol == ipv6.ProtocolNumber {
 			s.addConnectedRoute(ctx, id, addr.AddressWithPrefix)
 		}
@@ -697,113 +700,113 @@ func (s *Stack) allocDeviceName(prefix string, dstNs *inet.Namespace) string {
 	}
 }
 
-func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesView, linkInfoAttrs map[uint16]nlmsg.BytesView) *syserr.Error {
+func vethInitialFlags(info linux.InterfaceInfoMessage) uint32 {
+	flags := info.Flags
+	if info.Change != 0 {
+		flags &= info.Change
+	}
+	return flags & linux.IFF_UP
+}
+
+func (s *Stack) newVeth(ctx context.Context, info linux.InterfaceInfoMessage, linkAttrs map[uint16]nlmsg.BytesView, linkInfoAttrs map[uint16]nlmsg.BytesView) (retErr *syserr.Error) {
 	var (
-		linkInfoData  map[uint16]nlmsg.BytesView
-		ifinfomsg     linux.InterfaceInfoMessage
+		peerInfo      linux.InterfaceInfoMessage
 		peerLinkAttrs map[uint16]nlmsg.BytesView
 	)
-
-	peerStack := s
-	peerName := ""
-	ifname := ""
-
-	if v, ok := linkAttrs[linux.IFLA_IFNAME]; ok {
-		ifname = v.String()
-	}
 	if value, ok := linkInfoAttrs[linux.IFLA_INFO_DATA]; ok {
-		linkInfoData, ok = nlmsg.AttrsView(value).Parse()
+		linkInfoData, ok := nlmsg.AttrsView(value).Parse()
 		if !ok {
 			return syserr.ErrInvalidArgument
 		}
 		if v, ok := linkInfoData[linux.VETH_INFO_PEER]; ok {
-			if len(v) < ifinfomsg.SizeBytes() {
+			if len(v) < peerInfo.SizeBytes() {
 				return syserr.ErrInvalidArgument
 			}
-			attrsView := nlmsg.AttrsView(v[ifinfomsg.SizeBytes():])
-			peerLinkAttrs, ok = attrsView.Parse()
+			peerInfo.UnmarshalUnsafe(v[:peerInfo.SizeBytes()])
+			peerLinkAttrs, ok = nlmsg.AttrsView(v[peerInfo.SizeBytes():]).Parse()
 			if !ok {
 				return syserr.ErrInvalidArgument
 			}
-			if v, ok = peerLinkAttrs[linux.IFLA_IFNAME]; ok {
-				peerName = v.String()
-			}
-			if v, ok = peerLinkAttrs[linux.IFLA_NET_NS_FD]; ok {
-				fd, ok := v.Uint32()
-				if !ok {
-					return syserr.ErrInvalidArgument
-				}
-				f := inet.NamespaceByFDFromContext(ctx)
-				if f == nil {
-					return syserr.ErrInvalidArgument
-				}
-				ns, err := f(int32(fd))
-				if err != nil {
-					return syserr.FromError(err)
-				}
-				defer ns.DecRef(ctx)
-				peerStack = ns.Stack().(*Stack)
-			}
 		}
 	}
 
-	dstNs, sysErr := s.lockSrcAndDst(ctx, linkAttrs)
-	if sysErr != nil {
-		return sysErr
-	}
-	ep, peerEP := veth.NewPair(defaultMTU, veth.DefaultBacklogSize)
-	id := s.Stack.NextNICID()
-	peerID := peerStack.Stack.NextNICID()
-	if ifname == "" {
-		ifname = s.allocDeviceName("veth", dstNs)
-	}
-	// Linux's veth_setup uses ether_setup, which sets IFF_MULTICAST.
-	err := s.Stack.CreateNICWithOptions(id, packetsocket.New(ethernet.NewWithNetworkMTU(ep)), stack.NICOptions{
-		Name:      ifname,
-		Kind:      "veth",
-		Multicast: true,
-	})
+	dst := s
+	dstNs, err := linkDestination(ctx, linkAttrs)
 	if err != nil {
-		s.unlockSrcAndDst(ctx, dstNs)
-		peerEP.Close()
-		return syserr.TranslateNetstackError(err)
-	}
-	if err := s.setLinkLocked(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs); err != nil {
-		s.unlockSrcAndDst(ctx, dstNs)
-		peerEP.Close()
 		return err
 	}
-	s.unlockSrcAndDst(ctx, dstNs)
-
-	peerDstNs, sysErr := peerStack.lockSrcAndDst(ctx, peerLinkAttrs)
-	if sysErr != nil {
-		peerEP.Close()
-		return sysErr
+	if dstNs != nil {
+		defer dstNs.DecRef(ctx)
+		dst = dstNs.Stack().(*Stack)
 	}
-	defer peerStack.unlockSrcAndDst(ctx, peerDstNs)
-
-	if peerName == "" {
-		peerName = peerStack.allocDeviceName("veth", peerDstNs)
-	}
-
-	err = peerStack.Stack.CreateNICWithOptions(peerID, packetsocket.New(ethernet.NewWithNetworkMTU(peerEP)), stack.NICOptions{
-		Name:      peerName,
-		Kind:      "veth",
-		Multicast: true,
-	})
+	peer := s
+	peerNs, err := linkDestination(ctx, peerLinkAttrs)
 	if err != nil {
-		peerEP.Close()
-		return syserr.TranslateNetstackError(err)
+		return err
 	}
-	if peerLinkAttrs != nil {
-		if err := peerStack.setLinkLocked(ctx, peerID, peerLinkAttrs, 0 /* flags */, 0 /* change */, peerDstNs); err != nil {
-			peerStack.Stack.RemoveNIC(peerID)
-			peerEP.Close()
+	if peerNs != nil {
+		defer peerNs.DecRef(ctx)
+		peer = peerNs.Stack().(*Stack)
+	}
+	// Linux rejects an initial IFF_UP request for the peer.
+	if vethInitialFlags(peerInfo) != 0 {
+		return syserr.ErrNotConnected
+	}
+
+	dst.lockLinkPair(peer)
+	defer dst.unlockLinkPair(peer)
+	ep, peerEP := veth.NewPair(defaultMTU, veth.DefaultBacklogSize)
+	defer func() {
+		if retErr != nil {
+			ep.Close()
+		}
+	}()
+
+	id, err := dst.createVethNIC(ep, linkAttrs)
+	if err != nil {
+		return err
+	}
+	peerID, err := peer.createVethNIC(peerEP, peerLinkAttrs)
+	if err != nil {
+		return err
+	}
+	if err := dst.setLinkLocked(ctx, id, linkAttrs, 0, 0, nil, false /* notify */); err != nil {
+		return err
+	}
+	if err := peer.setLinkLocked(ctx, peerID, peerLinkAttrs, 0, 0, nil, false /* notify */); err != nil {
+		return err
+	}
+	if vethInitialFlags(info) != 0 {
+		if err := dst.setUpLocked(ctx, id, true); err != nil {
 			return err
 		}
 	}
-
+	peer.sendChangeEvent(ctx, peerID)
+	dst.sendChangeEvent(ctx, id)
 	return nil
+}
+
+// Precondition: s.linkMu is held.
+func (s *Stack) createVethNIC(ep *veth.Endpoint, attrs map[uint16]nlmsg.BytesView) (tcpip.NICID, *syserr.Error) {
+	name := ""
+	if v, ok := attrs[linux.IFLA_IFNAME]; ok {
+		name = v.String()
+	}
+	if name == "" {
+		name = s.allocDeviceName("veth", nil)
+	}
+	id := s.Stack.NextNICID()
+	// Linux's veth_setup uses ether_setup, which sets IFF_MULTICAST.
+	err := s.Stack.CreateNICWithOptions(id, packetsocket.New(ethernet.NewWithNetworkMTU(ep)), stack.NICOptions{
+		Name:      name,
+		Kind:      "veth",
+		Disabled:  true,
+		Multicast: true,
+	})
+	if err != nil {
+		return 0, syserr.TranslateNetstackError(err)
+	}
+	return id, nil
 }
 
 func (s *Stack) newBridge(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesView, linkInfoAttrs map[uint16]nlmsg.BytesView) *syserr.Error {
@@ -832,14 +835,14 @@ func (s *Stack) newBridge(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesV
 	if err != nil {
 		return syserr.TranslateNetstackError(err)
 	}
-	if err := s.setLinkLocked(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs); err != nil {
+	if err := s.setLinkLocked(ctx, id, linkAttrs, 0 /* flags */, 0 /* change */, dstNs, true /* notify */); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-func (s *Stack) newInterface(ctx context.Context, msg *nlmsg.Message, linkAttrs map[uint16]nlmsg.BytesView) *syserr.Error {
+func (s *Stack) newInterface(ctx context.Context, info linux.InterfaceInfoMessage, linkAttrs map[uint16]nlmsg.BytesView) *syserr.Error {
 	var (
 		linkInfoAttrs map[uint16]nlmsg.BytesView
 		kind          string
@@ -863,15 +866,14 @@ func (s *Stack) newInterface(ctx context.Context, msg *nlmsg.Message, linkAttrs 
 			}
 		}
 	}
-	// TODO(gvisor.dev/issue/16069): Like Linux, create interfaces down, and
-	// bring them up only when the request sets IFF_UP.
 	switch kind {
 	case "":
 		return syserr.ErrInvalidArgument
 	case "bridge":
+		// TODO(gvisor.dev/issue/16069): Create bridges down unless IFF_UP is set.
 		return s.newBridge(ctx, linkAttrs, linkInfoAttrs)
 	case "veth":
-		return s.newVeth(ctx, linkAttrs, linkInfoAttrs)
+		return s.newVeth(ctx, info, linkAttrs, linkInfoAttrs)
 	}
 	return syserr.ErrNotSupported
 }

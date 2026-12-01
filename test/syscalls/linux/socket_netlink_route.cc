@@ -3580,7 +3580,8 @@ struct VethRequest {
 
 struct VethRequest GetVethRequest(uint32_t seq, const char* ifname_first,
                                   const char* ifname_second,
-                                  int peer_netns_fd = -1) {
+                                  int peer_netns_fd = -1,
+                                  struct ifinfomsg peer_ifm = {}) {
   struct VethRequest req = {};
   req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
   req.hdr.nlmsg_type = RTM_NEWLINK;
@@ -3603,8 +3604,8 @@ struct VethRequest GetVethRequest(uint32_t seq, const char* ifname_first,
       addattr(&req.hdr, sizeof(req), IFLA_INFO_DATA, NULL, 0);
       struct rtattr* peer_data = NLMSG_TAIL(&req.hdr);
       {
-        struct ifinfomsg ifm = {};
-        addattr(&req.hdr, sizeof(req), VETH_INFO_PEER, &ifm, sizeof(ifm));
+        addattr(&req.hdr, sizeof(req), VETH_INFO_PEER, &peer_ifm,
+                sizeof(peer_ifm));
         if (strlen(ifname_second) > 0) {
           addattr(&req.hdr, sizeof(req), IFLA_IFNAME, ifname_second,
                   strlen(ifname_second));
@@ -3741,6 +3742,8 @@ void ReadProcNetDevInterfaceNames(std::vector<std::string>* names) {
 TEST(NetlinkRouteTest, VethAdd) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
 
   // Running the test in an ephemeral netns allows it to not interfere with
   // other tests that also want to create veth pairs with the same names.
@@ -3754,8 +3757,127 @@ TEST(NetlinkRouteTest, VethAdd) {
 
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
-  VethRequest req = GetVethRequest(kSeq, "veth1", "veth2");
-  EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+  const struct {
+    uint32_t flags;
+    uint32_t change;
+    uint32_t peer_flags;
+    uint32_t peer_change;
+    bool want_up;
+    int want_errno;
+  } cases[] = {
+      {0, 0, 0, 0, false, 0},
+      {IFF_UP, IFF_UP, 0, 0, true, 0},
+      {IFF_UP, 0, 0, 0, true, 0},
+      {IFF_UP, IFF_PROMISC, IFF_UP, IFF_PROMISC, false, 0},
+      {0, 0, IFF_UP, IFF_UP, false, ENOTCONN},
+      {0, 0, IFF_UP, 0, false, ENOTCONN},
+  };
+  uint32_t seq = kSeq;
+  for (const auto& test : cases) {
+    SCOPED_TRACE(seq);
+    const std::string first = absl::StrFormat("veth%ua", seq);
+    const std::string second = absl::StrFormat("veth%ub", seq);
+    struct ifinfomsg peer_ifm = {};
+    peer_ifm.ifi_flags = test.peer_flags;
+    peer_ifm.ifi_change = test.peer_change;
+    VethRequest req =
+        GetVethRequest(seq, first.c_str(), second.c_str(), -1, peer_ifm);
+    req.ifm.ifi_flags = test.flags;
+    req.ifm.ifi_change = test.change;
+    const PosixError result =
+        NetlinkRequestAckOrError(fd, seq++, &req, req.hdr.nlmsg_len);
+    if (test.want_errno != 0) {
+      EXPECT_EQ(result.errno_value(), test.want_errno);
+      EXPECT_EQ(if_nametoindex(first.c_str()), 0);
+      EXPECT_EQ(if_nametoindex(second.c_str()), 0);
+      continue;
+    }
+    ASSERT_NO_ERRNO(result);
+    const Link link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(first));
+    const Link peer = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(second));
+    EXPECT_EQ(link.flags & IFF_UP, test.want_up ? IFF_UP : 0);
+    EXPECT_EQ(peer.flags & IFF_UP, 0);
+  }
+}
+
+TEST(NetlinkRouteTest, VethAddInOtherNetns) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  const FileDescriptor src =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  const FileDescriptor dst =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const int dst_fd = dst.get();
+
+  for (uint32_t flags : {0u, static_cast<uint32_t>(IFF_UP)}) {
+    SCOPED_TRACE(flags);
+    const uint32_t seq = kSeq + flags;
+    const std::string first = absl::StrFormat("veth%ua", seq);
+    const std::string second = absl::StrFormat("veth%ub", seq);
+    VethRequest req = GetVethRequest(seq, first.c_str(), second.c_str());
+    req.ifm.ifi_flags = flags;
+    req.ifm.ifi_change = IFF_UP;
+    addattr(&req.hdr, sizeof(req), IFLA_NET_NS_FD, &dst_fd, sizeof(dst_fd));
+    ASSERT_NO_ERRNO(
+        NetlinkRequestAckOrError(src, seq, &req, req.hdr.nlmsg_len));
+
+    const Link link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(first));
+    EXPECT_EQ(link.flags & IFF_UP, flags);
+    EXPECT_EQ(if_nametoindex(second.c_str()), 0);
+    const std::vector<Link> links = ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(src));
+    bool found_peer = false;
+    for (const Link& peer : links) {
+      EXPECT_NE(peer.name, first);
+      if (peer.name == second) {
+        found_peer = true;
+        EXPECT_EQ(peer.flags & IFF_UP, 0);
+      }
+    }
+    EXPECT_TRUE(found_peer) << "Missing peer " << second;
+  }
+}
+
+TEST(NetlinkRouteTest, VethAddWithDuplicatePeerName) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  struct sockaddr_nl addr = {};
+  addr.nl_family = AF_NETLINK;
+  addr.nl_groups = RTMGRP_LINK | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
+  const FileDescriptor events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &addr));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  VethRequest req = GetVethRequest(kSeq, "veth1", "lo");
+  req.ifm.ifi_flags = IFF_UP;
+  req.ifm.ifi_change = IFF_UP;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+              PosixErrorIs(EEXIST, _));
+  EXPECT_EQ(if_nametoindex("veth1"), 0);
+  char buf[4096];
+  EXPECT_THAT(recv(events.get(), buf, sizeof(buf), MSG_DONTWAIT),
+              SyscallFailsWithErrno(EAGAIN));
 }
 
 TEST(NetlinkRouteTest, DeleteRouteRemovesFirstMatchOnly) {
@@ -4114,11 +4236,7 @@ TEST(NetlinkRouteTest, VethLinkLocalAddrOnUpDown) {
   addr.sin6_scope_id = veth1;
   ASSERT_EQ(inet_pton(AF_INET6, "fe80::ff:fe00:1", &addr.sin6_addr), 1);
 
-  // Linux creates veth interfaces down, but gVisor creates them up. Take veth1
-  // down so it starts down on both.
-  // TODO(gvisor.dev/issue/16069): Remove this once gVisor creates veth
-  // interfaces down.
-  ASSERT_NO_ERRNO(LinkChangeFlags(veth1, 0, IFF_UP));
+  EXPECT_THAT(Bindable(addr), IsPosixErrorOkAndHolds(false));
   // Linux configures veth1 only once it has a carrier, which needs veth2 up.
   ASSERT_NO_ERRNO(LinkChangeFlags(veth2, IFF_UP, IFF_UP));
 
